@@ -418,7 +418,7 @@ def extract_credentials(login_plain: bytes) -> Credentials | None:
     mac_tag, cipher = frame[:32], frame[32:]
     windows = [
         login_plain[i : i + 32]
-        for i in range(len(login_plain) - 32)
+        for i in range(len(login_plain) - 31)
         if all(33 <= b < 127 for b in login_plain[i : i + 32])
     ]
 
@@ -433,9 +433,14 @@ def extract_credentials(login_plain: bytes) -> Credentials | None:
         if candidate_key == mac_key:
             continue
         plain = aes_cbc_decrypt(candidate_key, cipher[:16], cipher)
-        runs = [m.group(0) for m in re.finditer(rb"[A-Za-z0-9+/=]{40,}", plain)]
-        if runs:
-            token = max(runs, key=len).decode("ascii")
+        # The decrypted credential record is binary, and its neighbouring bytes
+        # can also look like Base64. Match the padded 64-byte token exactly
+        # instead of taking the longest Base64-like run in the whole buffer.
+        token_match = re.search(rb"[A-Za-z0-9+/]{86}==", plain)
+        if token_match:
+            token_bytes = token_match.group(0)
+            base64.b64decode(token_bytes, validate=True)
+            token = token_bytes.decode("ascii")
             return Credentials(token=token, aes_key=candidate_key, mac_key=mac_key)
     return None
 
@@ -509,8 +514,13 @@ class DjmaxApiClient:
                 if not creds:
                     continue
 
-                if not self.start_session(app_ver, creds.token):
-                    continue
+                session_status, session_body = self.start_session(app_ver, creds.token)
+                if session_status != 200:
+                    detail = session_body[:200].decode("utf-8", "replace")
+                    raise FetcherError(
+                        f"addSessionStart rejected appVersion={app_ver} dataVer={data_ver}: "
+                        f"HTTP {session_status} {detail}"
+                    )
 
                 status, patterns = self.post(
                     ENDPOINTS["patterns"],
@@ -522,9 +532,11 @@ class DjmaxApiClient:
                     },
                 )
                 if status != 200 or not patterns:
-                    log.info("[login] appversion=%s dataver=%d rejected by playPatternList (%d)",
-                             app_ver, data_ver, status)
-                    continue
+                    detail = patterns[:200].decode("utf-8", "replace")
+                    raise FetcherError(
+                        f"playPatternList rejected appVersion={app_ver} dataVer={data_ver}: "
+                        f"HTTP {status} {detail}"
+                    )
 
                 log.info("[login] appversion=%s dataver=%d payload=%dB", app_ver, data_ver, len(body))
                 return AuthSession(app_ver, data_ver, len(body), creds)
@@ -533,8 +545,8 @@ class DjmaxApiClient:
 
         raise FetcherError("no appversion/dataver combination was accepted")
 
-    def start_session(self, app_version: str, token: str) -> bool:
-        status, _ = self.post(
+    def start_session(self, app_version: str, token: str) -> tuple[int, bytes]:
+        return self.post(
             ENDPOINTS["session"],
             {
                 HEADERS["token"]: token,
@@ -543,7 +555,6 @@ class DjmaxApiClient:
                 "content-type": "application/x-www-form-urlencoded",
             },
         )
-        return status == 200
 
 
 # ---------------------------------------------------------------------------
